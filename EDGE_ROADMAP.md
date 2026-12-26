@@ -73,6 +73,16 @@ evidence — not trading.
 
 ## E1 RESULTS — 2026-07-02 (Massive unlimited; real option minute-aggregates)
 
+> **Under correction (2026-12-26).** This run settled each condor on the day's
+> last 5-minute bar *including after-hours trading*, not the 16:00 ET close, and
+> read only the first page of underlying bars, so the newest sessions were
+> missing. Both are fixed in `research/options_backtest.py`. The numbers below
+> are kept as published until the rerun replaces them. The verdict that this
+> run shows no edge is not affected by the correction alone: a wrong settlement
+> price makes results noisier, it does not hide a profitable strategy behind
+> five losing configs. What the table cannot carry is the broader claim further
+> down that no DTE, symbol or structure choice can make money.
+
 0DTE iron condor on SPY, 90 days, **55 expiries**, walk-forward 60/40, $6 cost/round-trip,
 entry ~10:00 ET, held to settlement. Five configs (short-strike % OTM / wing width):
 

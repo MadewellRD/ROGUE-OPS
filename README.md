@@ -83,7 +83,7 @@ The machine is sound; the strategy is not. Tested on real data, walk-forward out
 | Strategy family | Result |
 |---|---|
 | 0DTE directional (long calls/puts, trend/breadth) | no edge |
-| 0DTE iron condor (5 configs, 55 expiries, real option prices) | no edge, degrades OOS |
+| 0DTE iron condor (5 configs, 55 expiries, real option prices) | no edge, degrades OOS (settlement under correction, see `EDGE_ROADMAP.md`) |
 | Momentum + top-10 breadth vs 1/3/5/7-day forward returns (SPY/QQQ/IWM) | OOS corr ≈ 0 |
 
 No signal tested predicts returns, so no DTE/symbol/structure choice makes money — the
