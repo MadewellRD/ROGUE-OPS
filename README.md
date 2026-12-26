@@ -56,14 +56,22 @@ trades without a sealed `ExecutionEnvelope`.
 ## Safety model (fail-closed by design)
 
 - **Kill switch** — durable + cross-process (a file under `ROGUE_OPS_HOME`), irreversible per
-  run, re-checked at every authority boundary; the console KILL button halts the loop.
+  run, re-checked at every authority boundary. The console KILL button blocks entries, closes
+  any open position through one sealed, audited, reduce-only exit, then stops the loop. If it
+  cannot close the position before the session ends, it says NOT FLAT and leaves it to you.
+- **0DTE hard exit** — 5 minutes before the close in New York time (15:55 ET, or 12:55 on early
+  closes), driven by the clock as well as by bars, so a stalled feed cannot skip it.
+- **Restart safety** — opens and closes go to an append-only, hash-chained position journal.
+  Startup compares it with the broker's positions and working orders: a confirmed position is
+  adopted, the day's realized P&L is restored, and any mismatch blocks entries.
 - **ARM gate** — PAPER/CAPITAL entries require an explicit operator ARM; SIM is exempt.
 - **Daily-loss governor** — accrues realized P&L from *actual fills*; engages the kill on
   breach (default `$250`) and blocks further entries.
 - **Sealed envelopes** — every order is an immutable, dual-SHA-256 `ExecutionEnvelope`,
   verified before any broker contact.
 - **Safe order lifecycle** — options priced off live NBBO as a marketable limit (naked market
-  orders refused unless explicitly forced); no-fill exits recover instead of stranding;
+  orders refused unless explicitly forced); an exit that is blocked, rejected or unfilled is
+  retried, and never sells more than the broker says is held;
   timed-out orders are cancelled; a reconnect watchdog restores a dropped IBKR session.
 - **Capital gate** — real-money mode requires explicit `CAPITAL_ARMED` + a passing preflight;
   layered and fail-closed.
@@ -75,7 +83,7 @@ The machine is sound; the strategy is not. Tested on real data, walk-forward out
 | Strategy family | Result |
 |---|---|
 | 0DTE directional (long calls/puts, trend/breadth) | no edge |
-| 0DTE iron condor (5 configs, 55 expiries, real option prices) | no edge, degrades OOS |
+| 0DTE iron condor (5 configs, 62 expiries, real option prices, settlement corrected 2026-12-26) | no edge, every config negative OOS |
 | Momentum + top-10 breadth vs 1/3/5/7-day forward returns (SPY/QQQ/IWM) | OOS corr ≈ 0 |
 
 No signal tested predicts returns, so no DTE/symbol/structure choice makes money — the
@@ -87,22 +95,22 @@ codebase audit in [`CODEBASE_AUDIT.md`](CODEBASE_AUDIT.md); remediation log in
 
 | Path | Purpose |
 |------|---------|
-| `market/` | IBKR live snapshot feed, `MarketSnapshot`, the `market_loop` |
+| `market/` | IBKR live snapshot feed, `MarketSnapshot`, session calendar (ET), the `market_loop` |
 | `advisory/` | rolling `IndicatorEngine` (EMA/RSI/MACD/ATR/VWAP) + `SignalEngine` + optional Ollama shadow advisor |
-| `execution/` | state machine, sealed envelope, router, position store/bridge, exit engine, position sizing |
+| `execution/` | state machine, sealed envelope, router, position store/bridge/journal, startup reconciliation, exit engine, position sizing |
 | `broker/` | `BrokerRuntime` boundary + IBKR runtime/broker + pricing (+ Robinhood MCP for equities) |
 | `capital/` | balance store, daily-loss governor, capital gate/preflight, trade ledger + scorecard |
 | `governance/` | kill switch, arm switch, risk engine, ops state, paths, audit store, bootstrap |
 | `api/` | operator console (`terminal_server.py`, `terminal_state.py`, `console.html`) |
 | `research/` | backtest harness, strategy candidates, intraday study, options backtest, forward-return study |
-| `tools/` | 23-test suite (`run_all_tests.py`), paper entrypoint (`run_paper_ibkr.py`), probes |
+| `tools/` | 26-test suite (`run_all_tests.py`), paper entrypoint (`run_paper_ibkr.py`), probes |
 
 ## Quickstart
 
 ### SIM + tests (no broker, no cloud)
 
 ```bash
-python tools/run_all_tests.py      # 23 tests, each in an isolated process
+python tools/run_all_tests.py      # 26 tests, each in an isolated process
 ```
 
 ### Paper trading (Dockerized, IBKR feed)

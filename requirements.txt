@@ -16,3 +16,6 @@ openai
 
 # HTTP Client Library
 requests
+
+# Time zone database (required on Windows)
+tzdata

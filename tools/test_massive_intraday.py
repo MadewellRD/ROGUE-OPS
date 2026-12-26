@@ -42,6 +42,21 @@ def test_intraday_bars_path_and_parse():
     assert bars[0].close == 100.5 and bars[1].close == 101.5
 
 
+def test_intraday_bars_follows_pagination():
+    pages = {
+        "/v2/aggs/ticker/SPY/range/5/minute/2026-04-03/2026-07-02?adjusted=true&sort=asc&limit=50000":
+            {"results": CANNED["results"][1:], "next_url": "https://elsewhere.example/v2/aggs/next?cursor=abc"},
+        "/v2/aggs/next?cursor=abc": {"results": CANNED["results"][:1]},
+    }
+    orig = M._get
+    M._get = lambda path, *, api_key=None, timeout=10: pages[path]
+    try:
+        bars = M.intraday_bars("SPY", "2026-04-03", "2026-07-02")
+    finally:
+        M._get = orig
+    assert [b.close for b in bars] == [100.5, 101.5]
+
+
 def test_keep_rth_filters_to_regular_session():
     import datetime as dt
     from research.intraday import keep_rth
@@ -67,6 +82,7 @@ def test_keep_rth_filters_to_regular_session():
 
 def main() -> None:
     test_intraday_bars_path_and_parse()
+    test_intraday_bars_follows_pagination()
     test_keep_rth_filters_to_regular_session()
     print("MASSIVE INTRADAY PASS — intraday_bars range path/parse + RTH filter (EDT/EST, weekend, open/close bounds)")
 

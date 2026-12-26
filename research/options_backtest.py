@@ -21,9 +21,12 @@ import math
 import time as _time
 from typing import Dict, List, Optional, Tuple
 
-from market.market_data_massive import _get, parse_aggs, intraday_bars, MassiveError
-from research.intraday import _et_offset_hours
+from market.market_data_massive import Bar, MassiveError, _get, intraday_bars, parse_aggs
+from market.session_calendar import eastern_to_utc, session_close_et
+from research.intraday import keep_rth
 
+
+BAR_MINUTES = 5
 
 # Massive REST is rate-limited (HTTP 429). Throttle + exponential backoff so a
 # multi-leg historical sweep completes instead of dropping most days.
@@ -108,10 +111,7 @@ def summarize(pnls: List[float]) -> Dict:
 # ==================================================
 
 def _entry_target_ms(day: str, hour_et: int = 10, minute_et: int = 0) -> int:
-    d = dt.date.fromisoformat(day)
-    midnight_utc = dt.datetime(d.year, d.month, d.day, tzinfo=dt.timezone.utc)
-    off = _et_offset_hours(midnight_utc)  # EDT -4 / EST -5
-    target = midnight_utc + dt.timedelta(hours=hour_et - off, minutes=minute_et)
+    target = eastern_to_utc(dt.date.fromisoformat(day), dt.time(hour_et, minute_et))
     return int(target.timestamp() * 1000)
 
 
@@ -129,15 +129,24 @@ def _leg_price(ticker: str, day: str, target_ms: int) -> Optional[float]:
     return b.close if b.close and b.close > 0 else None
 
 
-def _spy_day_map(symbol: str, date_from: str, date_to: str) -> Dict[str, Tuple[float, float]]:
-    """{day: (entry_spot ~10:00, close)} from SPY 5-min RTH-ish bars."""
-    bars = intraday_bars(symbol, date_from, date_to, multiplier=5, timespan="minute")
-    by_day: Dict[str, List] = {}
-    for b in bars:
+def _day_map(bars: List[Bar]) -> Dict[str, Tuple[float, float]]:
+    """{day: (entry spot ~10:00 ET, settlement)} from 5-min underlying bars.
+
+    Settlement is the close of the last regular-session bar, the one ending at
+    the closing bell. Bars outside regular hours are discarded first: expiring
+    SPY options are worth their intrinsic value at the close, whatever the ETF
+    does afterwards. A day whose closing bar is missing is left out rather than
+    settled on an earlier price."""
+    by_day: Dict[str, List[Bar]] = {}
+    for b in keep_rth(bars):
         by_day.setdefault(b.date, []).append(b)
     out: Dict[str, Tuple[float, float]] = {}
     for day, bs in by_day.items():
         bs.sort(key=lambda x: x.t_ms)
+        d = dt.date.fromisoformat(day)
+        close_ms = int(eastern_to_utc(d, session_close_et(d)).timestamp() * 1000)
+        if bs[-1].t_ms + BAR_MINUTES * 60_000 != close_ms:
+            continue
         tgt = _entry_target_ms(day)
         entry = min(bs, key=lambda x: abs(x.t_ms - tgt)).close
         out[day] = (entry, bs[-1].close)
@@ -167,13 +176,14 @@ def _pick(chain: List[dict], kind: str, want_k: float, side: str):
 
 def run(symbol: str = "SPY", days: int = 45, short_pct: float = 0.004,
         wing: float = 2.0, cost_usd: float = 6.0, split: float = 0.6,
-        verbose: bool = True) -> Dict:
-    """Backtest a 0DTE iron condor over the last `days`. Returns IS/OOS stats."""
-    today = dt.datetime.now(dt.timezone.utc).date()
-    d_from = (today - dt.timedelta(days=days)).isoformat()
-    d_to = today.isoformat()
+        verbose: bool = True, end: Optional[str] = None) -> Dict:
+    """Backtest a 0DTE iron condor over the `days` up to `end` (YYYY-MM-DD,
+    default today). Pass `end` to make a run reproducible. Returns IS/OOS stats."""
+    d_end = dt.date.fromisoformat(end) if end else dt.datetime.now(dt.timezone.utc).date()
+    d_from = (d_end - dt.timedelta(days=days)).isoformat()
+    d_to = d_end.isoformat()
 
-    spy = _spy_day_map(symbol, d_from, d_to)
+    spy = _day_map(intraday_bars(symbol, d_from, d_to, multiplier=BAR_MINUTES, timespan="minute"))
     expiries = sorted(spy.keys())
     trades: List[Tuple[str, float]] = []   # (day, pnl)
     skipped = 0
@@ -216,7 +226,8 @@ def run(symbol: str = "SPY", days: int = 45, short_pct: float = 0.004,
     n = len(trades)
     cut = int(n * split)
     res = {
-        "symbol": symbol, "days": days, "expiries_traded": n, "skipped": skipped,
+        "symbol": symbol, "days": days, "date_from": d_from, "date_to": d_to,
+        "sessions": len(expiries), "expiries_traded": n, "skipped": skipped,
         "params": {"short_pct": short_pct, "wing": wing, "cost_usd": cost_usd},
         "all": summarize(pnls),
         "in_sample": summarize(pnls[:cut]),

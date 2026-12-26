@@ -22,6 +22,7 @@ from execution.position_sizing_authority import (
 )
 from execution.execution_contracts import ExecutionResult, now_utc
 from execution.execution_audit import create_audit_record
+from execution.position_store import get_position_store
 from governance.audit_store import get_audit_store
 from governance.kill_switch import kill_active
 
@@ -110,6 +111,23 @@ def _sim_execute(envelope: ExecutionEnvelope, quantity: int) -> ExecutionResult:
 # AUTHORITATIVE EXECUTION — EXIT
 # ==================================================
 
+def _reduces_open_position(intent) -> bool:
+    """An EXIT may only close what is open: same contract, opposite side, and no
+    more than the held quantity. The broker layer re-checks against the broker."""
+    positions = get_position_store()
+    if not positions.has_open_position():
+        return False
+    p = positions.get_open_position()
+    opt = intent.option
+    return (
+        opt is not None
+        and (intent.symbol, opt.expiry, opt.strike, opt.right)
+        == (p.symbol, p.expiry, p.strike, p.right)
+        and intent.action != p.action
+        and intent.quantity <= p.quantity
+    )
+
+
 def execute(envelope: ExecutionEnvelope, account_id: str) -> ExecutionResult:
     audit = get_audit_store()
 
@@ -121,8 +139,18 @@ def execute(envelope: ExecutionEnvelope, account_id: str) -> ExecutionResult:
     if envelope.action != "EXIT":
         return _blocked(audit, envelope, "UNSIZED_ENTRY_FORBIDDEN")
 
+    if not _reduces_open_position(envelope.intent):
+        return _blocked(audit, envelope, "EXIT_NOT_REDUCE_ONLY")
+
     if kill_active():
-        return _blocked(audit, envelope, "KILL_SWITCH")
+        if not envelope.kill_exit:
+            return _blocked(audit, envelope, "KILL_SWITCH")
+        audit.append(
+            create_audit_record(
+                record_type="KILL_EXIT_AUTHORIZED",
+                payload={"envelope_hash": envelope.envelope_hash, "envelope": envelope.to_dict()},
+            )
+        )
 
     if envelope.execution_mode == "SIM":
         result = _sim_execute(envelope, envelope.intent.quantity)

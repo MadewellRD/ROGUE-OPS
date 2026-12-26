@@ -119,9 +119,20 @@ no Steady**: live data *and* order execution both go through **IBKR**, via
    it trades.
 
 Because the loop shares `/data`, the console **KILL** button halts it — it writes
-`/data/KILL`, the loop stops on its next cycle, and won't resume until you clear
-the file and restart. That shared kill is what makes an auto-restarting trader
-safe.
+`/data/KILL`, the loop closes any open position with a reduce-only order, stops,
+and won't resume until you clear the file and restart. That shared kill is what
+makes an auto-restarting trader safe. If the loop logs `NOT FLAT`, it could not
+close the position before the session ended: close it in TWS yourself.
+
+On every start the loop compares `/data/position_journal.jsonl` with what IBKR
+reports. It adopts a position both agree on, and blocks entries on any mismatch
+(the log lists each one under `[RECONCILE]`). If a journaled position was closed
+outside the loop, record how, then restart:
+
+```powershell
+docker compose --profile paper run --rm loop python tools/resolve_position.py
+docker compose --profile paper run --rm loop python tools/resolve_position.py --exit-price 0 --reason "expired worthless"
+```
 
 Feed/timing notes: the live feed is rolling 1-min `reqHistoricalData` bars, so
 indicators warm over ~20 minutes; tune with `IBKR_BAR_SIZE`, `IBKR_DURATION`,

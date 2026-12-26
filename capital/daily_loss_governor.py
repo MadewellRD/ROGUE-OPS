@@ -12,13 +12,15 @@
 # - Engaging the kill switch when breached (fail-closed)
 # - Reporting breach state so the risk engine can block new entries
 #
-# Explicitly NOT responsible for: persistence, strategy, execution, market data.
+# Explicitly NOT responsible for: persistence (the position journal restores the
+# total at startup), strategy, execution, market data.
 #
 
 import os
 import datetime as dt
 
 from governance.kill_switch import engage_kill
+from market.session_calendar import to_eastern
 
 
 # ==================================================
@@ -38,7 +40,8 @@ DEFAULT_MAX_DAILY_LOSS_USD = 250.0
 # ==================================================
 
 def _current_trading_day() -> str:
-    return dt.datetime.utcnow().strftime("%Y-%m-%d")
+    """The ET date, so the total never resets during a session."""
+    return to_eastern(dt.datetime.now(dt.timezone.utc)).date().isoformat()
 
 
 def _max_loss() -> float:
@@ -78,7 +81,25 @@ def record_realized_pnl(*, pnl_usd: float) -> None:
 
     _roll(_current_trading_day())
     _REALIZED_PNL_USD += pnl_usd
+    _enforce_limit()
 
+
+def restore_realized_pnl(*, pnl_usd: float) -> None:
+    """
+    Startup only: set today's realized P&L from the position journal, so a
+    restart cannot reset the daily-loss limit. Engages the kill on a breach.
+    """
+    global _REALIZED_PNL_USD
+
+    if not _governed():
+        return
+
+    _roll(_current_trading_day())
+    _REALIZED_PNL_USD = pnl_usd
+    _enforce_limit()
+
+
+def _enforce_limit() -> None:
     if _REALIZED_PNL_USD <= -_max_loss():
         engage_kill(
             reason=(

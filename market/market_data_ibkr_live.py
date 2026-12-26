@@ -23,24 +23,21 @@ from typing import Callable, List, Optional
 
 from market.market_data import MarketSnapshot
 from market.market_data_normalizer import normalize_market_data
+from market.session_calendar import SESSION_OPEN_ET, session_close_et, to_eastern
 
 
 def _session_et(now: Optional[dt.datetime] = None) -> str:
-    """Best-effort US-equity session from ET wall-clock. Context only (never
-    price-gating). Fails soft to REGULAR if tz data is unavailable."""
-    try:
-        from zoneinfo import ZoneInfo
-        now = now or dt.datetime.now(ZoneInfo("America/New_York"))
-    except Exception:
-        return "REGULAR"
-    if now.weekday() >= 5:
+    """US-equity session from ET wall-clock, honoring holidays and early closes."""
+    et = to_eastern(now or dt.datetime.now(dt.timezone.utc))
+    close = session_close_et(et.date())
+    if close is None:
         return "CLOSED"
-    t = now.time()
-    if dt.time(4, 0) <= t < dt.time(9, 30):
+    t = et.time()
+    if dt.time(4, 0) <= t < SESSION_OPEN_ET:
         return "PRE"
-    if dt.time(9, 30) <= t < dt.time(16, 0):
+    if SESSION_OPEN_ET <= t < close:
         return "REGULAR"
-    if dt.time(16, 0) <= t < dt.time(20, 0):
+    if close <= t < dt.time(20, 0):
         return "POST"
     return "CLOSED"
 

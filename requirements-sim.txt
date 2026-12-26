@@ -12,3 +12,6 @@
 # Imported transitively by main.py's market data adapter.
 # The SIM execution path itself makes no network calls.
 requests
+
+# America/New_York clock on Windows, which has no system tz database.
+tzdata

@@ -71,28 +71,61 @@ losses included**. Until E1 shows a positive out-of-sample number, **capital sta
 and the safest, most honest use of the (now P0-hardened) machine is gathering paper
 evidence — not trading.
 
-## E1 RESULTS — 2026-07-02 (Massive unlimited; real option minute-aggregates)
+## E1 RESULTS — corrected 2026-12-26 (Massive; real option minute-aggregates)
 
-0DTE iron condor on SPY, 90 days, **55 expiries**, walk-forward 60/40, $6 cost/round-trip,
-entry ~10:00 ET, held to settlement. Five configs (short-strike % OTM / wing width):
+0DTE iron condor on SPY, 2026-04-03 to 2026-07-02, **62 sessions**, walk-forward 60/40,
+$6 cost/round-trip, entry ~10:00 ET, held to settlement at the 16:00 ET close. Five configs
+(short-strike % OTM / wing width). Reproduce with `research.options_backtest.run(days=90,
+end="2026-07-02", short_pct=..., wing=...)`.
 
-| short% / wing | exp $/trade | win % | worst | total | **OOS exp** | OOS total |
-|---|---|---|---|---|---|---|
-| 0.4% / $2 | −10.91 | 65% | −181 | −600 | **−19.46** | −428 |
-| 0.6% / $2 | −11.04 | 76% | −183 | −607 | **−16.95** | −373 |
-| 0.8% / $3 | −13.55 | 87% | −281 | −745 | **−26.00** | −572 |
-| 1.2% / $5 | −18.68 | 53% | −483 | −1028 | **−30.03** | −661 |
-| 0.6% / $5 | −15.29 | 78% | −451 | −841 | **−32.23** | −709 |
+| short% / wing | trades | exp $/trade | win % | worst | total | IS exp | **OOS exp** | OOS total |
+|---|---|---|---|---|---|---|---|---|
+| 0.4% / $2 | 62 | −13.58 | 61% | −174 | −842 | −6.76 | **−23.68** | −592 |
+| 0.6% / $2 | 61 | −8.80 | 77% | −183 | −537 | −3.58 | **−16.32** | −408 |
+| 0.8% / $3 | 61 | −2.08 | 90% | −280 | −127 | +9.53 | **−18.80** | −470 |
+| 1.2% / $5 | 61 | −0.33 | 57% | −255 | −20 | +4.08 | **−6.68** | −167 |
+| 0.6% / $5 | 62 | −0.65 | 77% | −451 | −40 | +12.92 | **−20.72** | −518 |
 
-**Verdict: NO EDGE. E1 gate = STOP.** Every config loses, in-sample AND out-of-sample, and
-degrades out-of-sample. Pushing strikes further OTM raises the win rate to 87% but the tail
-losses grow faster — the textbook premium-selling trap (0DTE premium is efficiently priced;
-retail selling it pays the costs + eats the tail). This is the second edge family tested and
+Three trades are missing: Massive returned an error for two option legs on one session.
+
+**Verdict: NO EDGE. E1 gate = STOP.** Every config loses out-of-sample. Three of the five are
+positive in-sample and then lose out-of-sample, which is what overfitting noise looks like,
+not an edge. Pushing strikes further OTM raises the win rate to 90% but the tail losses grow
+faster: the textbook premium-selling trap. This is the second edge family tested and
 rejected: **directional (long calls/puts) = no edge; defined-risk premium (condors) = no edge.**
+
+### What the correction changed
+
+The run published on 2026-07-02 had two defects, both fixed in `research/options_backtest.py`:
+
+1. **Settlement price.** It settled each condor on the day's last 5-minute bar, and Massive's
+   bars include after-hours trading, so the price could be from as late as 19:55 ET. The mean
+   error was $1.40 per session, and $14.37 on 2026-04-07. Settlement is now the last
+   regular-session bar, which must end at the close; it is within $1.04 of the official
+   daily close on every session.
+2. **Missing sessions.** It read only the first page of underlying bars, which ended on
+   2026-06-23, so it covered 55 sessions instead of 62.
+
+Replaying the old method on the same data reproduces the published table to within a few
+dollars per config, which confirms the data and the comparison. The original table, for the
+record:
+
+| short% / wing | exp $/trade | win % | worst | total | OOS exp | OOS total |
+|---|---|---|---|---|---|---|
+| 0.4% / $2 | −10.91 | 65% | −181 | −600 | −19.46 | −428 |
+| 0.6% / $2 | −11.04 | 76% | −183 | −607 | −16.95 | −373 |
+| 0.8% / $3 | −13.55 | 87% | −281 | −745 | −26.00 | −572 |
+| 1.2% / $5 | −18.68 | 53% | −483 | −1028 | −30.03 | −661 |
+| 0.6% / $5 | −15.29 | 78% | −451 | −841 | −32.23 | −709 |
+
+Losses are smaller after correction, and the 1.2% / $5 and 0.6% / $5 configs are close to
+breakeven over the whole sample. Sixty-two sessions are too few to tell a −$0.33 expectancy
+from zero, so this result says there is no evidence of an edge, not that every condor
+structure must lose.
 
 ## Conclusion
 
-Both plausible edge families are exhausted and negative on real data, IS and OOS. **There is
+Both plausible edge families are exhausted and negative out-of-sample on real data. **There is
 no demonstrated edge in this system.** Per the gate, we STOP: do not build E2/E3, do not
 deploy capital. This is a *success* of the evidence process — a well-built, safe, audited
 machine was prevented from trading a strategy that loses. The system's honest value is as a
@@ -116,7 +149,7 @@ power: momentum and top-10 breadth do not forecast SPY/QQQ/IWM forward returns, 
 
 Three independent tests on real data, all negative out-of-sample:
 1. 0DTE directional (long calls/puts, trend) — no edge.
-2. 0DTE iron condor (5 configs, 55 expiries) — no edge, degrades OOS.
+2. 0DTE iron condor (5 configs, 62 expiries, corrected 2026-12-26) — no edge, every config negative OOS.
 3. Multi-day forward returns from momentum + top-10 breadth (3 ETFs × 4 horizons) — OOS corr ≈ 0.
 
 No signal tested predicts returns, so **no DTE, symbol, or structure choice will make money** —

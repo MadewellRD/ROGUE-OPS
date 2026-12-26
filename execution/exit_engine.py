@@ -13,7 +13,9 @@
 # EXIT IS SUPREME:
 # - EXIT may bypass risk
 # - EXIT may bypass authorization
-# - EXIT may NOT bypass OPS / Kill
+# - Under OPS HALT / Kill, only the KILL_SWITCH exit is permitted: a sealed,
+#   audited, reduce-only order that flattens the open position. Everything
+#   else stays blocked.
 #
 # Explicitly NOT responsible for:
 # - Order execution
@@ -28,6 +30,7 @@ from typing import Literal, Optional, Dict, Any
 
 from execution.position import Position
 from market.market_data import MarketSnapshot
+from market.session_calendar import is_expired, is_hard_exit_due
 
 
 # ==================================================
@@ -65,34 +68,37 @@ class ExitEngine:
     """
 
     # --------------------------------------------------
-    # HARD TIME STOP (0DTE)
-    # US market close = 21:00 UTC
-    # --------------------------------------------------
-    HARD_EXIT_TIME_UTC = dt.time(20, 55)  # 5-minute buffer
-
-    # --------------------------------------------------
     # Indicator thresholds (AUTHORITATIVE)
     # --------------------------------------------------
     RSI_EXIT_OVERBOUGHT = 70.0
     RSI_EXIT_OVERSOLD = 30.0
 
+    # --------------------------------------------------
+    # HARD TIME STOP (0DTE): 5 minutes before the session close, in ET
+    # --------------------------------------------------
+    @staticmethod
+    def time_exit_due(position: Position, now_utc: dt.datetime) -> bool:
+        return is_hard_exit_due(now_utc) or is_expired(position.expiry, now_utc)
 
     def evaluate(
         self,
         *,
         position: Position,
-        snapshot: MarketSnapshot,
+        snapshot: Optional[MarketSnapshot],
         indicators: Dict[str, Any],
         ops_halted: bool,
+        now_utc: Optional[dt.datetime] = None,
     ) -> Optional[ExitDirective]:
         """
         Determine whether the position must exit.
 
         Inputs:
             position     : Open Position (Phase C1)
-            snapshot     : MarketSnapshot (Phase 10)
+            snapshot     : MarketSnapshot (Phase 10); None when the exit is
+                           driven by the clock or the kill, not by a new bar
             indicators   : Aggregated indicator assertions
             ops_halted   : OPS or Kill state
+            now_utc      : decision time; defaults to the snapshot's timestamp
 
         Returns:
             ExitDirective if exit required, else None
@@ -107,9 +113,7 @@ class ExitEngine:
         # --------------------------------------------------
         # Time-based hard stop (0DTE)
         # --------------------------------------------------
-        now_utc = snapshot.timestamp_utc.time()
-
-        if now_utc >= self.HARD_EXIT_TIME_UTC:
+        if self.time_exit_due(position, now_utc or snapshot.timestamp_utc):
             return ExitDirective(reason="TIME_HARD_STOP")
 
         # --------------------------------------------------
