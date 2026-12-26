@@ -13,8 +13,9 @@
 # execution driver executes.
 #
 
+import datetime as dt
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from ops_config import OPSConfig
 from governance.kill_switch import kill_active, engage_kill
@@ -26,6 +27,133 @@ from advisory.signal_engine import SignalEngine
 from execution.state_machine import StateMachineV2, SystemState
 from execution.execution_driver import execute_and_apply
 from execution.position_store import get_position_store
+from market.session_calendar import is_expired, is_session_open
+
+
+# Seconds between attempts to close a position when an exit did not complete.
+EXIT_RETRY_SECONDS = 5.0
+
+
+def _on_session_clock(execution_mode: str) -> bool:
+    """SIM and REPLAY run on synthetic or historical time, not the wall clock."""
+    return execution_mode not in ("SIM", "REPLAY")
+
+
+def _utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+# ==================================================
+# Exit attempts
+# ==================================================
+
+def _attempt_exit(
+    *,
+    snapshot,
+    indicators: dict,
+    state_machine: StateMachineV2,
+    account_id: str,
+    execution_mode: str,
+    now_utc: Optional[dt.datetime] = None,
+) -> str:
+    """Evaluate the exit rules once and act on them: EXIT | EXIT_FAILED | HOLD.
+    A failed attempt leaves the position managed, so the caller can retry."""
+    try:
+        exit_env = state_machine.manage_position(
+            snapshot=snapshot,
+            indicators=indicators,
+            execution_mode=execution_mode,
+            now_utc=now_utc,
+        )
+    except Exception as e:
+        # E.g. the kill engaged between the exit decision and sealing the order.
+        print(f"[MARKET LOOP] exit not authorized: {e}")
+        return "EXIT_FAILED"
+    if exit_env is None:
+        return "HOLD"
+    ok = execute_and_apply(
+        envelope=exit_env, state_machine=state_machine, account_id=account_id,
+    )
+    return "EXIT" if ok else "EXIT_FAILED"
+
+
+def clock_exit_step(
+    *,
+    now_utc: dt.datetime,
+    state_machine: StateMachineV2,
+    positions,
+    account_id: str,
+    execution_mode: str,
+) -> Optional[str]:
+    """
+    Enforce the hard exit from the wall clock, between bars. The hard exit must
+    not depend on the data feed: with a stalled feed no bar would ever arrive to
+    trigger it. Returns None when there is nothing to do.
+    """
+    if not _on_session_clock(execution_mode) or not positions.has_open_position():
+        return None
+    position = positions.get_open_position()
+    if is_expired(position.expiry, now_utc):
+        # Its session is over, so no order can close it any more.
+        engage_kill(reason=f"POSITION_HELD_PAST_EXPIRY:{position.position_id}")
+        return "EXPIRED_UNRESOLVED"
+    if not state_machine.exit_engine.time_exit_due(position, now_utc):
+        return None
+    return _attempt_exit(
+        snapshot=None, indicators={}, state_machine=state_machine,
+        account_id=account_id, execution_mode=execution_mode, now_utc=now_utc,
+    )
+
+
+def flatten_on_kill(
+    *,
+    state_machine: StateMachineV2,
+    positions,
+    account_id: str,
+    execution_mode: str,
+    clock: Callable[[], dt.datetime] = _utc_now,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    """
+    Close the open position after a kill, then return. The kill still blocks
+    every entry; this is the single reduce-only order path it leaves open.
+
+    Retries until the position is closed or the session ends. Returns True when
+    flat. False means a position is still open and needs the operator.
+    """
+    while positions.has_open_position():
+        if _on_session_clock(execution_mode) and not is_session_open(clock()):
+            break
+        status = _attempt_exit(
+            snapshot=None, indicators={}, state_machine=state_machine,
+            account_id=account_id, execution_mode=execution_mode,
+        )
+        _publish_state()
+        if status == "EXIT":
+            break
+        if not _on_session_clock(execution_mode):
+            break   # the SIM fill is deterministic; a retry cannot differ
+        sleep(EXIT_RETRY_SECONDS)
+
+    if not positions.has_open_position():
+        print("[MARKET LOOP] Kill active: flat.")
+        return True
+    p = positions.get_open_position()
+    print(
+        f"[MARKET LOOP][CRITICAL] Kill active and NOT FLAT: {p.action} {p.quantity} "
+        f"{p.symbol} {p.expiry} {p.strike}{p.right} is still open. Close it in TWS, "
+        f"then record it with tools/resolve_position.py."
+    )
+    return False
+
+
+def _publish_state() -> None:
+    """Keep the operator console's view fresh (best-effort)."""
+    try:
+        from api.terminal_state import publish_state_file
+        publish_state_file()
+    except Exception:
+        pass
 
 
 # ==================================================
@@ -45,7 +173,7 @@ def market_step(
     """
     Run one decision cycle against a snapshot + indicators.
 
-    Returns a short status: EXIT | HOLD | ENTRY | ENTRY_DENIED | ENTRY_FAILED | NO_SIGNAL.
+    Returns a short status: EXIT | EXIT_FAILED | HOLD | ENTRY | ENTRY_DENIED | ENTRY_FAILED | NO_SIGNAL.
     No network, no sleep — safe to drive directly from tests.
     """
 
@@ -54,18 +182,13 @@ def market_step(
     # --------------------------------------------------
     if positions.has_open_position():
         if state_machine.state == SystemState.MANAGING_POSITION:
-            exit_env = state_machine.manage_position(
+            return _attempt_exit(
                 snapshot=snapshot,
                 indicators=indicators.required,
+                state_machine=state_machine,
+                account_id=account_id,
                 execution_mode=execution_mode,
             )
-            if exit_env is not None:
-                execute_and_apply(
-                    envelope=exit_env,
-                    state_machine=state_machine,
-                    account_id=account_id,
-                )
-                return "EXIT"
         return "HOLD"
 
     # --------------------------------------------------
@@ -110,7 +233,8 @@ def run_market_loop(
 ) -> None:
     """
     Market runtime host. Acquires data, computes indicators, and runs one
-    market_step per cycle. Kill-dominant.
+    market_step per cycle. Kill-dominant: a kill blocks entries, flattens any open
+    position through the reduce-only exit path, and ends the loop.
 
     Data source: `snapshot_provider` is REQUIRED — a callable(symbol) ->
     MarketSnapshot | None, where None means "no new bar this cycle" (skip). The
@@ -144,11 +268,19 @@ def run_market_loop(
 
     print("\n--- ROGUE MARKET RUNTIME STARTED (SignalEngine path) ---")
     iteration = 0
+    next_clock_exit = 0.0
 
     try:
         while True:
             if kill_active():
                 print("[MARKET LOOP] Kill active — exiting.")
+                flatten_on_kill(
+                    state_machine=state_machine,
+                    positions=positions,
+                    account_id=account_id,
+                    execution_mode=execution_mode,
+                )
+                _publish_state()
                 return
 
             iteration += 1
@@ -158,21 +290,32 @@ def run_market_loop(
                 # (see tools/run_paper_ibkr.py). Fail closed rather than run blind.
                 engage_kill(reason="NO_SNAPSHOT_PROVIDER")
                 print("[MARKET LOOP] No snapshot_provider — fail-closed halt.")
-                return
+                continue  # the kill branch above flattens and returns
+
+            if time.monotonic() >= next_clock_exit:
+                clock_status = clock_exit_step(
+                    now_utc=_utc_now(),
+                    state_machine=state_machine,
+                    positions=positions,
+                    account_id=account_id,
+                    execution_mode=execution_mode,
+                )
+                if clock_status is not None:
+                    print(f"[MARKET LOOP] hard exit: {clock_status}")
+                    _publish_state()
+                    next_clock_exit = time.monotonic() + EXIT_RETRY_SECONDS
+                    continue
+
             snapshot = snapshot_provider(symbol)
             if snapshot is None:
-                try:
-                    from api.terminal_state import publish_state_file
-                    publish_state_file()  # heartbeat: keep the console's view fresh between bars
-                except Exception:
-                    pass
+                _publish_state()  # heartbeat: keep the console's view fresh between bars
                 time.sleep(1)
                 continue  # no new bar yet — do not advance indicators
 
             indicators = indicator_engine.update(snapshot)
             if not isinstance(indicators, IndicatorAssertion):
                 engage_kill(reason="INDICATOR_AUTHORITY_VIOLATION")
-                return
+                continue  # the kill branch above flattens and returns
 
             status = market_step(
                 snapshot=snapshot,

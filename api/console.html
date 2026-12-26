@@ -204,7 +204,7 @@
             <button class="btn kill" id="ctl-kill">⛔ ENGAGE KILL</button>
             <button class="btn" id="ctl-clear">CLEAR KILL FILE</button>
             <button class="btn" id="ctl-arm">ARM CAPITAL (INTENT)</button>
-            <span class="ctlnote" id="ctl-msg">Kill writes the durable flag the live loop honors on its next check; clearing needs a restart to resume. Arming alone cannot place a real-money order.</span>
+            <span class="ctlnote" id="ctl-msg">Kill writes the durable flag the live loop honors on its next check: it closes any open position, then stops; clearing needs a restart to resume. Arming alone cannot place a real-money order.</span>
           </div>
         </div>
       </div>
@@ -510,7 +510,7 @@
   function flash(msg){ const e=$('ctl-msg'); const old=e.innerHTML; e.innerHTML='<b class="am">'+msg+'</b>'; setTimeout(()=>{e.innerHTML=old;},4000); }
 
   async function doKill(){
-    if(!confirm('ENGAGE KILL?\n\nThis writes the durable kill file. A running trading loop will halt on its next check and will NOT resume until restarted.')) return;
+    if(!confirm('ENGAGE KILL?\n\nThis writes the durable kill file. On its next check a running trading loop closes any open position, halts, and will NOT resume until restarted.')) return;
     const res = await post('/control/kill',{reason:'operator: console kill'});
     flash(res.ok?'KILL ENGAGED — durable kill file written.':'kill failed: '+(res.error||'?')); poll();
   }

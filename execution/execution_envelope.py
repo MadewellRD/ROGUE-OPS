@@ -21,7 +21,8 @@ from governance.kill_switch import kill_active, kill_context
 # Canonical envelope metadata
 # ==================================================
 
-SCHEMA_VERSION = "EXECUTION_ENVELOPE_V1"
+# V2 adds kill_exit to the sealed payload.
+SCHEMA_VERSION = "EXECUTION_ENVELOPE_V2"
 ENGINE_VERSION = "ROGUE_OPS_CORE_V1"
 
 # LAW version hash must be updated ONLY when Tier-1 LAW changes
@@ -73,6 +74,10 @@ class ExecutionEnvelope:
     risk_ok: bool
     authorized: bool
 
+    # True only for the reduce-only EXIT that flattens an open position while
+    # the kill switch or an OPS HALT is active. Sealed with the envelope.
+    kill_exit: bool
+
     # Metadata
     schema_version: str
     engine_version: str
@@ -97,20 +102,25 @@ class ExecutionEnvelope:
         ops_state: OPSState,
         risk_ok: bool,
         authorized: bool,
+        kill_exit: bool = False,
     ) -> "ExecutionEnvelope":
         """
         Create a sealed, immutable execution envelope.
 
         FAIL-CLOSED.
-        Kill-dominant.
+        Kill-dominant: under kill or HALT nothing is created except a
+        kill_exit EXIT.
         Illegal states are structurally impossible.
         """
 
+        if kill_exit and action != "EXIT":
+            raise RuntimeError("kill_exit is only valid for an EXIT")
+
         # --------------------------------------------------
-        # GLOBAL KILL AUTHORITY (ABSOLUTE)
+        # GLOBAL KILL AUTHORITY
         # --------------------------------------------------
 
-        if kill_active():
+        if kill_active() and not kill_exit:
             ctx = kill_context()
             raise RuntimeError(
                 f"KILL ACTIVE — envelope creation blocked "
@@ -121,7 +131,7 @@ class ExecutionEnvelope:
         # OPS HALT
         # --------------------------------------------------
 
-        if ops_state == "HALT":
+        if ops_state == "HALT" and not kill_exit:
             raise RuntimeError("OPS HALT — envelope creation blocked")
 
         # --------------------------------------------------
@@ -163,6 +173,7 @@ class ExecutionEnvelope:
             "ops_state": ops_state,
             "risk_ok": risk_ok,
             "authorized": authorized,
+            "kill_exit": kill_exit,
             "created_utc": created_utc,
         }
 
@@ -188,6 +199,7 @@ class ExecutionEnvelope:
             ops_state=ops_state,
             risk_ok=risk_ok,
             authorized=authorized,
+            kill_exit=kill_exit,
             schema_version=SCHEMA_VERSION,
             engine_version=ENGINE_VERSION,
             law_version_hash=LAW_VERSION_HASH,
@@ -217,6 +229,7 @@ class ExecutionEnvelope:
                 "ops_state": self.ops_state,
                 "risk_ok": self.risk_ok,
                 "authorized": self.authorized,
+                "kill_exit": self.kill_exit,
                 "created_utc": self.created_utc,
             }
         )
@@ -301,6 +314,7 @@ class ExecutionEnvelope:
             "ops_state": self.ops_state,
             "risk_ok": self.risk_ok,
             "authorized": self.authorized,
+            "kill_exit": self.kill_exit,
             "signal_context_hash": self.intent.signal_context_hash,
             "intent": self._intent_payload(self.intent),
         }

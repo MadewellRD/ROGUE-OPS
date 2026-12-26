@@ -20,6 +20,9 @@ SecurityType = Literal["STK", "OPT"]
 ActionType = Literal["BUY", "SELL"]
 SymbolType = Literal["SPY", "IWM"]
 
+# strategy_tag carried by every intent that closes a position (derive_exit).
+EXIT_STRATEGY_TAG = "EXIT"
+
 ExecutionStatus = Literal[
     "SUBMITTED",
     "REJECTED",
@@ -182,7 +185,7 @@ class ExecutionIntent:
             sec_type=self.sec_type,
             quantity=self.quantity,
             action=exit_action,
-            strategy_tag="EXIT",
+            strategy_tag=EXIT_STRATEGY_TAG,
             signal_context_hash=None,
             option=self.option,
         )

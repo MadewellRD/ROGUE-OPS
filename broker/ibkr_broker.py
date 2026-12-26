@@ -15,10 +15,11 @@
 #
 
 import os
-from typing import Optional
+from typing import Dict, List, Optional
 
-from execution.execution_contracts import ExecutionIntent
+from execution.execution_contracts import EXIT_STRATEGY_TAG, ExecutionIntent
 from broker.broker_runtime import BrokerOrderResult
+from broker.broker_truth import BrokerHolding, WorkingOrder, contract_key
 
 # IBKR supports both equities and options.
 _SUPPORTED_SEC_TYPES = {"STK", "OPT"}
@@ -34,9 +35,61 @@ class IBKRBroker:
 
     def __init__(self, account_id: Optional[str] = None):
         self.account_id = account_id or os.getenv("IBKR_ACCOUNT_ID")
+        # Exit orders whose outcome was unknown when we stopped waiting, by
+        # intent id. A retry checks these first, so a late fill is booked
+        # instead of being sold a second time.
+        self._unconfirmed_exits: Dict[str, int] = {}
 
     def supports(self, intent: ExecutionIntent) -> bool:
         return intent.sec_type in _SUPPORTED_SEC_TYPES
+
+    # ==================================================
+    # Broker truth
+    # ==================================================
+
+    def _own(self, items: list, account_id: Optional[str]) -> list:
+        """Rows for our account. "PAPER" is the placeholder used when no account
+        id is configured; it matches every account on the session."""
+        if account_id in (None, "", "PAPER"):
+            return items
+        return [i for i in items if i.account == account_id]
+
+    def option_holdings(self, account_id: Optional[str] = None) -> List[BrokerHolding]:
+        from broker.ibkr_runtime import get_ibkr_runtime
+        return self._own(get_ibkr_runtime().option_holdings(), account_id or self.account_id)
+
+    def working_option_orders(self, account_id: Optional[str] = None) -> List[WorkingOrder]:
+        from broker.ibkr_runtime import get_ibkr_runtime
+        return self._own(get_ibkr_runtime().working_option_orders(), account_id or self.account_id)
+
+    def _late_exit_fill(self, runtime, intent: ExecutionIntent) -> Optional[BrokerOrderResult]:
+        """The fill of an earlier attempt at this same exit, if it filled after
+        we stopped waiting for it."""
+        oid = self._unconfirmed_exits.get(intent.intent_id)
+        price = runtime.fill_price(oid) if oid is not None else None
+        if price is None:
+            return None
+        del self._unconfirmed_exits[intent.intent_id]
+        return BrokerOrderResult(order_id=oid, raw={
+            "broker": "IBKR", "symbol": intent.symbol, "sec_type": intent.sec_type,
+            "action": intent.action, "quantity": intent.quantity,
+            "fill_price": price, "status": runtime.order_status(oid), "late_fill": True,
+        })
+
+    def _assert_reduce_only(self, intent: ExecutionIntent, qty: int) -> None:
+        """An exit must never open or flip a position. Raises unless the broker
+        holds at least `qty` on the closing side and has no order working on the
+        same contract. If the broker cannot answer, the exit is not sent; the
+        loop retries it."""
+        o = intent.option
+        key = contract_key(intent.symbol, o.expiry, o.strike, o.right)
+        working = [w for w in self.working_option_orders() if w.key == key]
+        if working:
+            raise RuntimeError(f"REDUCE_ONLY: order {working[0].order_id} is still working on {key}")
+        held = sum(h.quantity for h in self.option_holdings() if h.key == key)
+        closable = held if intent.action == "SELL" else -held
+        if closable < qty:
+            raise RuntimeError(f"REDUCE_ONLY: broker holds {held} x {key}, cannot {intent.action} {qty}")
 
     def execute_intent(
         self,
@@ -60,6 +113,13 @@ class IBKRBroker:
             contract = build_option_contract(intent.symbol, intent.option)
         else:
             contract = build_stock_contract(intent.symbol)
+
+        is_exit = intent.strategy_tag == EXIT_STRATEGY_TAG
+        if is_exit:
+            late = self._late_exit_fill(runtime, intent)
+            if late is not None:
+                return late
+            self._assert_reduce_only(intent, qty)
 
         order = Order()
         order.action = intent.action            # BUY / SELL (authoritative)
@@ -95,6 +155,8 @@ class IBKRBroker:
             order.orderType = "MKT"
 
         oid = runtime.next_order_id()
+        if is_exit:
+            self._unconfirmed_exits[intent.intent_id] = oid
         runtime.placeOrder(oid, contract, order)
 
         # Capture the real fill so downstream P&L / daily-loss governance is
@@ -113,6 +175,9 @@ class IBKRBroker:
             except Exception as e:
                 print(f"[IBKR][CANCEL_ERROR] oid={oid}: {e}")
             fill_price = runtime.wait_for_fill(oid, timeout=2.0)
+
+        if is_exit and fill_price is not None:
+            self._unconfirmed_exits.pop(intent.intent_id, None)
 
         return BrokerOrderResult(
             order_id=oid,

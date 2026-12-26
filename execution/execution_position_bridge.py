@@ -14,17 +14,20 @@
 # - Risk decisions
 # - Strategy logic
 # - Market data
-# - Persistence beyond position store
+# - Persistence format (see position_journal)
 #
 
 import datetime as dt
 import uuid
 
+from execution import position_journal
 from execution.execution_envelope import ExecutionEnvelope
 from execution.execution_contracts import ExecutionResult
 from execution.position import Position
+from execution.position_journal import is_journaled
 from execution.position_store import get_position_store
 from execution.state_machine import StateMachineV2
+from governance.kill_switch import engage_kill
 
 
 class ExecutionPositionBridge:
@@ -62,6 +65,10 @@ class ExecutionPositionBridge:
         if intent.sec_type != "OPT":
             raise RuntimeError("Phase 15 only supports options positions")
 
+        # What was actually executed, which sizing may have reduced below the
+        # requested quantity. A reduce-only exit must match the real holding.
+        quantity = result.raw.get("quantity", intent.quantity)
+
         position = Position(
             position_id=str(uuid.uuid4()),
             symbol=intent.symbol,
@@ -70,11 +77,11 @@ class ExecutionPositionBridge:
             strike=intent.option.strike,
             right=intent.option.right,
             action=intent.action,
-            quantity=intent.quantity,
+            quantity=quantity,
             entry_price=entry_price,
             intent_id=intent.intent_id,
             envelope_hash=envelope.envelope_hash,
-            opened_at_utc=dt.datetime.utcnow(),
+            opened_at_utc=dt.datetime.now(dt.timezone.utc),
         )
 
         # Authoritative mutation
@@ -82,6 +89,15 @@ class ExecutionPositionBridge:
 
         # Advance lifecycle
         self.state_machine.on_position_opened()
+
+        if is_journaled(envelope.execution_mode):
+            try:
+                position_journal.record_open(position)
+            except Exception as e:
+                # A live position that a restart would forget is not acceptable:
+                # the kill stops entries and flattens it.
+                print(f"[JOURNAL][ERROR] open not recorded: {e}")
+                engage_kill(reason=f"POSITION_JOURNAL_WRITE_FAILED:{e}")
 
     # ==================================================
     # EXIT HANDLING (PHASE 59)
@@ -126,24 +142,17 @@ class ExecutionPositionBridge:
         # Realized P&L computation (brokerage-grade)
         # --------------------------------------------------
 
-        multiplier = 100  # Options contract multiplier
         qty = position.quantity
-
-        if position.action == "BUY":
-            pnl = (exit_price - position.entry_price) * qty * multiplier
-        else:
-            pnl = (position.entry_price - exit_price) * qty * multiplier
-
-        realized_pnl = round(pnl, 2)
+        realized_pnl = position.realized_pnl(exit_price)
 
         # --------------------------------------------------
         # Paired-trade record (entry + exit) for the scorecard.
         # Captured BEFORE we drop the position; advisory only.
         # --------------------------------------------------
 
-        opened = getattr(position, "opened_at_utc", None)
-        closed = dt.datetime.utcnow()
-        held_seconds = (closed - opened).total_seconds() if isinstance(opened, dt.datetime) else None
+        opened = position.opened_at_utc
+        closed = dt.datetime.now(dt.timezone.utc)
+        held_seconds = (closed - opened).total_seconds()
 
         paired = {
             "realized_pnl_usd": realized_pnl,
@@ -155,9 +164,9 @@ class ExecutionPositionBridge:
             "quantity": qty,
             "entry_price": position.entry_price,
             "exit_price": exit_price,
-            "opened_at_utc": str(opened) if opened else None,
-            "closed_at_utc": closed.replace(microsecond=0).isoformat() + "Z",
-            "held_seconds": round(held_seconds, 1) if held_seconds is not None else None,
+            "opened_at_utc": str(opened),
+            "closed_at_utc": closed.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            "held_seconds": round(held_seconds, 1),
             "envelope_hash": getattr(envelope, "envelope_hash", None),
             "execution_mode": getattr(envelope, "execution_mode", None),
         }
@@ -171,5 +180,16 @@ class ExecutionPositionBridge:
         # Advance lifecycle
         self.state_machine.on_position_closed()
         self.state_machine.on_audit_complete()
+
+        if is_journaled(envelope.execution_mode):
+            try:
+                position_journal.record_close(
+                    position.position_id, exit_price=exit_price, realized_pnl_usd=realized_pnl,
+                )
+            except Exception as e:
+                # The journal still shows the position open, so the next startup
+                # will find a mismatch and block entries until it is resolved.
+                print(f"[JOURNAL][ERROR] close not recorded: {e}")
+                engage_kill(reason=f"POSITION_JOURNAL_WRITE_FAILED:{e}")
 
         return paired

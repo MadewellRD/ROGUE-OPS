@@ -18,6 +18,7 @@
 # - Enforces CAPITAL readiness gate (Phase 31)
 #
 
+import datetime as dt
 import time
 from enum import Enum, auto
 
@@ -30,6 +31,7 @@ from governance.arm_switch import arm_active
 from advisory.time_authority import evaluate_entry_time
 
 from governance.risk_engine import RiskEngineV2
+from execution.position import Position
 from execution.position_store import get_position_store
 from execution.exit_engine import ExitEngine, ExitDirective
 
@@ -70,6 +72,7 @@ class StateMachineV2:
         self.positions = get_position_store()
 
         self.state = SystemState.IDLE
+        self.entry_block_reason: str | None = None
 
         print("[OK] OPS State Machine READY (Phase C2 + Phase 26 + Phase 31)")
 
@@ -102,6 +105,22 @@ class StateMachineV2:
                 self.state = SystemState.HALTED
 
     # ==================================================
+    # STARTUP RECONCILIATION
+    # ==================================================
+
+    def block_entries(self, reason: str) -> None:
+        """Refuse every new entry for the life of this process. Exits are
+        unaffected."""
+        self.entry_block_reason = reason
+
+    def adopt_position(self, position: Position) -> None:
+        """Resume managing a position opened by an earlier process."""
+        if self.state != SystemState.IDLE:
+            raise RuntimeError("Can only adopt a position from IDLE")
+        self.positions.open_position(position)
+        self.state = SystemState.MANAGING_POSITION
+
+    # ==================================================
     # ENTRY AUTHORIZATION
     # ==================================================
 
@@ -124,6 +143,9 @@ class StateMachineV2:
             self.ops.halt(reason="KILL_OR_OPS_HALTED")
             self.state = SystemState.HALTED
             raise RuntimeError("OPS HALTED")
+
+        if self.entry_block_reason:
+            raise RuntimeError(f"ENTRY_BLOCKED:{self.entry_block_reason}")
 
         if self.positions.has_open_position():
             raise RuntimeError("Open position already exists")
@@ -205,25 +227,33 @@ class StateMachineV2:
     def manage_position(
         self,
         *,
-        snapshot: MarketSnapshot,
+        snapshot: MarketSnapshot | None,
         indicators: dict,
         execution_mode: str,
+        now_utc: dt.datetime | None = None,
     ) -> ExecutionEnvelope | None:
         """
         Evaluate exit conditions.
 
-        If exit is required, return an EXIT envelope.
+        If exit is required, return an EXIT envelope. Under kill or OPS HALT that
+        is a kill_exit envelope: the one order still permitted.
+
+        `snapshot` may be None when the kill or the clock drives the exit; the
+        clock path passes `now_utc`.
         """
 
         if self.state != SystemState.MANAGING_POSITION:
             engage_kill(reason="MANAGE_WHEN_NOT_MANAGING")
             raise RuntimeError("Invalid manage_position call")
 
+        halted = self.ops.is_halted() or kill_active()
+
         directive = self.exit_engine.evaluate(
             position=self.positions.get_open_position(),
             snapshot=snapshot,
             indicators=indicators,
-            ops_halted=self.ops.is_halted() or kill_active(),
+            ops_halted=halted,
+            now_utc=now_utc,
         )
 
         if directive is None:
@@ -238,6 +268,7 @@ class StateMachineV2:
             ops_state=self.ops.get(),
             risk_ok=True,
             authorized=True,
+            kill_exit=halted,
         )
 
         self.state = SystemState.EXITING_POSITION
@@ -256,8 +287,8 @@ class StateMachineV2:
 
     def on_exit_failed(self) -> None:
         """Recover from an EXIT that was authorized (manage_position advanced the
-        state to EXITING_POSITION) but did not complete — typically a no-fill /
-        timeout at the broker. Revert to MANAGING_POSITION so exit supremacy
+        state to EXITING_POSITION) but did not complete: the order was blocked,
+        the broker raised, or it did not fill in time. Revert to MANAGING_POSITION so exit supremacy
         re-evaluates and re-issues the exit next cycle, instead of stranding the
         loop in EXITING_POSITION with a live position the engine can no longer
         act on. The working order is cancelled in the broker layer before this is

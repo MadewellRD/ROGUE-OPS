@@ -112,6 +112,15 @@ def parse_aggs(raw: Dict[str, Any]) -> List[Bar]:
     return bars
 
 
+def _next_page_path(next_url: Optional[str]) -> Optional[str]:
+    """Path and query of a pagination link. The host is dropped on purpose:
+    _get always sends the API key to the configured base URL, never elsewhere."""
+    if not next_url:
+        return None
+    parts = urllib.parse.urlsplit(next_url)
+    return f"{parts.path}?{parts.query}" if parts.query else parts.path
+
+
 # ==================================================
 # Public (historical) API
 # ==================================================
@@ -136,13 +145,21 @@ def intraday_bars(
     limit: int = 50000,
 ) -> List[Bar]:
     """Intraday OHLCV bars (e.g. 5-minute) for a stock/ETF over [from, to].
-    Requires the Options-Basic (intraday-entitled) tier. Returns sorted Bars."""
-    raw = _get(
+    Requires the Options-Basic (intraday-entitled) tier. Returns sorted Bars.
+
+    Includes overnight, pre-market and after-hours bars. `limit` caps the
+    one-minute base bars behind a page, not the bars returned, so ranges past
+    about two months span several pages; all of them are fetched."""
+    path = (
         f"/v2/aggs/ticker/{urllib.parse.quote(symbol)}/range/{int(multiplier)}/{timespan}/"
-        f"{date_from}/{date_to}?adjusted=true&sort=asc&limit={int(limit)}",
-        api_key=api_key,
+        f"{date_from}/{date_to}?adjusted=true&sort=asc&limit={int(limit)}"
     )
-    return parse_aggs(raw)
+    results: List[Dict[str, Any]] = []
+    while path:
+        raw = _get(path, api_key=api_key)
+        results.extend(raw.get("results") or [])
+        path = _next_page_path(raw.get("next_url"))
+    return parse_aggs({"results": results})
 
 
 def option_prev_bar(option_ticker: str, *, api_key: Optional[str] = None) -> Optional[Bar]:

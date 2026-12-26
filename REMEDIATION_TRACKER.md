@@ -50,9 +50,9 @@
 | ID | Owner | Action | Gate (done = ) | Status |
 |---|---|---|---|---|
 | ROGUE-001 | Claude | Sizing reads the **wrong cache**. Point `position_sizing_authority` at `balance_store.get_snapshot(...)` (as `capital_preflight.py:129` already does), or hydrate `_CACHED_SNAPSHOT` from SQLite. | In-container `get_cached`/sizing returns a real balance; a PAPER ENTRY produces qty≥1 instead of `BALANCE_CACHE_EMPTY`. | ☑ verified: `get_cached_snapshot` → $5,148 netliq in `rogue-loop` |
-| ROGUE-002 | Claude | EXIT fill-missing raises **uncaught** and crashes the loop. Wrap the EXIT path; add `on_exit_failed` (mirror `on_entry_failed`); reconcile/cancel the working order before retry. | Forced no-fill exit: loop survives, state reverts, order cancelled, position not stranded. New test green. | ☑ `on_exit_failed` + driver try/except; `test_exit_recovery` |
+| ROGUE-002 | Claude | EXIT fill-missing raises **uncaught** and crashes the loop. Wrap the EXIT path; add `on_exit_failed` (mirror `on_entry_failed`); reconcile/cancel the working order before retry. | Forced no-fill exit: loop survives, state reverts, order cancelled, position not stranded. New test green. | ☑ `on_exit_failed` + driver try/except; `test_exit_recovery`. Extended to blocked and raised exits, with a reduce-only check against the broker before every retry; `test_paper_lifecycle` |
 | ROGUE-003 | Claude | **No cancel, no reconnect** anywhere. Add cancel-on-timeout (`cancelOrder`/`reqGlobalCancel`); add reconnect + re-subscribe; wire `classify_ibkr_error`. | Timed-out order is cancelled at broker; simulated disconnect auto-reconnects and resumes. | ☑ cancel-on-no-fill (`cancel_order` + recheck) + reconnect watchdog (1101/1102 health); validated connects cleanly — forced-drop reconnect not yet observed |
-| ROGUE-015 | Claude | Tests are **SIM-only** → masked ROGUE-001/002. Add an integration test driving a real PAPER entry→exit round-trip (mocked broker fills incl. no-fill + partial). | Test in `tools/run_all_tests.py`, green, exercises the live lifecycle (not just SIM). | ◐ exit lifecycle covered (`test_exit_recovery`); full live PAPER round-trip still pending |
+| ROGUE-015 | Claude | Tests are **SIM-only** → masked ROGUE-001/002. Add an integration test driving a real PAPER entry→exit round-trip (mocked broker fills incl. no-fill + partial). | Test in `tools/run_all_tests.py`, green, exercises the live lifecycle (not just SIM). | ☑ full PAPER round-trip on a fake broker: reject, no-fill, late fill, restart, kill, clock change (`test_paper_lifecycle`, `test_kill_flatten`, `test_session_calendar`). Partial fills are ROGUE-006 |
 
 ## P1 — required before any CAPITAL exposure
 | ID | Owner | Action | Gate (done = ) | Status |
@@ -77,7 +77,7 @@
 | ROGUE-012 | Claude | Connection multiplicity / clientId churn (singleton + per-fetch `_HistClient`). Reuse one connection. | Single IBKR client for data+exec; stable clientId; reconnect path. | ☐ |
 | ROGUE-023 | Claude | Prune/refresh stale docs (PHASE25_RECERT, PHASE3_SUMMARY, CAPITAL_GO_LIVE_AUTHORIZATION, ACTION_PLAN, EDGE_ROADMAP, CODEBASE_REVIEW). | Docs reflect reality; no false claims (e.g., "sizing reads the store"). | ☐ |
 | ROGUE-016 | Claude | `LAW_VERSION_HASH` placeholder baked into the seal. Wire a real version or drop the pretense. | LAW version is real or removed. | ☐ |
-| ROGUE-017 | Claude | `Position.opened_at_utc` naive `utcnow()` vs tz-aware elsewhere. | tz-aware throughout. | ☐ |
+| ROGUE-017 | Claude | `Position.opened_at_utc` naive `utcnow()` vs tz-aware elsewhere. | tz-aware throughout. | ☑ |
 | ROGUE-018 | Claude | Live balance `snapshot_hash=None` (audit fidelity). | Hash computed for live snapshots. | ☐ |
 | ROGUE-019 | Claude | Containers reach host Ollama `:11434` (advisory-only). Confirm intended; document. | Documented/scoped; no action if accepted. | ☐ |
 | ROGUE-024 | Will + Claude | **Massive WebSocket** real-time feed (the WS actually wanted; the deleted `ws_server` was unrelated). Stream live quotes to replace the stale last-bar spot (also addresses ROGUE-011). **Verify Massive WS entitlement on the current tier first.** | Live WS quotes feed the loop; strike derived from a real-time price, not a stale bar. | ☐ |
@@ -88,7 +88,7 @@
 - [ ] ROGUE-001 — a real PAPER ENTRY sizes and submits (observed in `rogue-loop`).
 - [x] ROGUE-002 — a forced no-fill EXIT recovers cleanly; loop does not crash. (`test_exit_recovery`)
 - [~] ROGUE-003 — cancel-on-no-fill + reconnect watchdog implemented & live; forced-disconnect reconnect not yet observed.
-- [ ] ROGUE-015 — PAPER entry→exit integration test is in the suite and green.
+- [x] ROGUE-015 — PAPER entry→exit integration test is in the suite and green. (`test_paper_lifecycle`)
 - [ ] One full paper round-trip observed end-to-end (signal → order → fill → P&L → governor → ledger).
 
 ## What I need from you (owner decisions)

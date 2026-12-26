@@ -41,6 +41,13 @@ class Position:
     # Time
     opened_at_utc: dt.datetime
 
+    def realized_pnl(self, exit_price: float, multiplier: int = 100) -> float:
+        """Realized P&L in USD if the whole position closes at exit_price."""
+        per_share = exit_price - self.entry_price
+        if self.action == "SELL":
+            per_share = -per_share
+        return round(per_share * self.quantity * multiplier, 2)
+
     # ==================================================
     # Exit intent authority (CANONICAL)
     # ==================================================

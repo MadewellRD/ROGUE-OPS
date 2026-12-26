@@ -24,11 +24,13 @@
 import time
 import threading
 import datetime as dt
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from ibapi.client import EClient
 from ibapi.wrapper import EWrapper
 
+from broker.broker_truth import BrokerHolding, WorkingOrder, contract_key
+from execution.position_store import get_position_store
 from governance.kill_switch import kill_active
 from capital.balance_store import write_snapshot
 from capital.account_balance_authority import AccountBalanceSnapshot
@@ -40,6 +42,16 @@ from capital.account_balance_authority import AccountBalanceSnapshot
 
 _RUNTIME = None
 _RUNTIME_LOCK = threading.Lock()
+
+
+# Order states in which an order can no longer fill.
+_DEAD_ORDER_STATES = {"Filled", "Cancelled", "ApiCancelled", "Inactive"}
+
+
+def _reconnect_suppressed() -> bool:
+    """Under kill the session is not re-established, unless an open position
+    still has to be flattened through it."""
+    return kill_active() and not get_position_store().has_open_position()
 
 
 # ==================================================
@@ -76,6 +88,13 @@ class IBKRRuntime(EWrapper, EClient):
         self._order_status: Dict[int, str] = {}
         self._order_messages: Dict[int, str] = {}
         self._order_fills: Dict[int, dict] = {}
+
+        # Positions / open-orders snapshot plumbing (reconciliation, reduce-only)
+        self._truth_lock = threading.Lock()
+        self._holdings: Optional[List[BrokerHolding]] = None
+        self._holdings_done = threading.Event()
+        self._open_orders: Optional[Dict[int, WorkingOrder]] = None
+        self._open_orders_done = threading.Event()
 
         # Market-data snapshot plumbing (for marketable-limit pricing)
         self._md_req_id = 90000
@@ -233,6 +252,63 @@ class IBKRRuntime(EWrapper, EClient):
         return self.fill_price(order_id)
 
     # ==================================================
+    # Broker truth: option positions and working orders
+    # ==================================================
+
+    def option_holdings(self, timeout: float = 10.0) -> List[BrokerHolding]:
+        """Every non-zero option position the broker reports. Raises if the
+        broker does not answer in full: an empty list always means flat."""
+        with self._truth_lock:
+            self._holdings_done.clear()
+            self._holdings = []
+            try:
+                self.reqPositions()
+                if not self._holdings_done.wait(timeout):
+                    raise RuntimeError("IBKR_POSITIONS_TIMEOUT")
+                return list(self._holdings)
+            finally:
+                self._holdings = None
+                self.cancelPositions()
+
+    def position(self, account, contract, position, avgCost):
+        holdings = self._holdings
+        if holdings is None or contract.secType != "OPT" or int(position) == 0:
+            return
+        holdings.append(BrokerHolding(
+            account=account, key=_contract_key(contract), quantity=int(position),
+        ))
+
+    def positionEnd(self):
+        self._holdings_done.set()
+
+    def working_option_orders(self, timeout: float = 10.0) -> List[WorkingOrder]:
+        """Every option order still live at the broker, from any API client.
+        Raises if the broker does not answer in full."""
+        with self._truth_lock:
+            self._open_orders_done.clear()
+            self._open_orders = {}
+            try:
+                self.reqAllOpenOrders()
+                if not self._open_orders_done.wait(timeout):
+                    raise RuntimeError("IBKR_OPEN_ORDERS_TIMEOUT")
+                return list(self._open_orders.values())
+            finally:
+                self._open_orders = None
+
+    def openOrder(self, orderId, contract, order, orderState):
+        orders = self._open_orders
+        if orders is None or contract.secType != "OPT" or orderState.status in _DEAD_ORDER_STATES:
+            return
+        # Orders placed by hand in TWS all report orderId 0; permId is unique.
+        orders[order.permId or orderId] = WorkingOrder(
+            order_id=orderId, account=order.account, key=_contract_key(contract),
+            action=order.action, quantity=int(order.totalQuantity),
+        )
+
+    def openOrderEnd(self):
+        self._open_orders_done.set()
+
+    # ==================================================
     # Market-data snapshot (for marketable-limit pricing)
     # ==================================================
 
@@ -385,11 +461,12 @@ class IBKRRuntime(EWrapper, EClient):
 
     def _reconnect_loop(self):
         """Ensure the client<->TWS socket stays up; reconnect if it drops.
-        Kill-aware (never re-establishes autonomy while halted) and fail-soft —
+        Kill-aware (while halted it reconnects only to flatten an open position)
+        and fail-soft —
         a no-op while connected, so it is harmless under normal operation."""
         while True:
             time.sleep(self.RECONNECT_INTERVAL_SECONDS)
-            if kill_active():
+            if _reconnect_suppressed():
                 continue
             try:
                 connected = self.isConnected()
@@ -403,7 +480,7 @@ class IBKRRuntime(EWrapper, EClient):
         feed. Single-flight (lock), kill-aware, never raises into the watchdog."""
         with self._reconnect_lock:
             try:
-                if self.isConnected() or kill_active():
+                if self.isConnected() or _reconnect_suppressed():
                     return
             except Exception:
                 pass
@@ -433,6 +510,12 @@ class IBKRRuntime(EWrapper, EClient):
                 print("[IBKR][RECONNECT] reconnected — account summary re-subscribed")
             except Exception as e:
                 print(f"[IBKR][RECONNECT] failed: {e}")
+
+
+def _contract_key(contract):
+    return contract_key(
+        contract.symbol, contract.lastTradeDateOrContractMonth, contract.strike, contract.right
+    )
 
 
 # ==================================================
